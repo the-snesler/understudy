@@ -107,6 +107,10 @@ Things to know:
   - That connection carries the activity, with the same status as your real clients.
   - It's invisible whenever there's nothing to show, so others see exactly the status they would
     without this app.
+  - It closes while none of your clients are connected, and reconnects for a moment every 3 minutes
+    (or as soon as something starts playing) to see whether you're back. While it's open, Discord
+    counts you as connected and holds back your phone's push notifications. So your activity can
+    take up to 3 minutes to appear after you open Discord.
 - With that turned off, the activity is published as a **headless session** instead, which works
   with Discord closed. The catches:
   - a headless session makes you appear online, even while Invisible;
@@ -310,6 +314,9 @@ URL, e.g. `1145360` from `store.steampowered.com/app/1145360/`), so only games p
 - **Shown as online after closing a browser tab.** Discord keeps a web client's session for a
   while after the tab closes, so Understudy keeps showing your activity until Discord drops it.
   The desktop app disconnects cleanly.
+- **Phone notifications missing while your computer is awake.** Discord doesn't push to your phone
+  while a desktop client is active. The desktop app's notification settings control how long you must
+  be inactive before your phone gets them again.
 - **Nothing shows while you're Invisible.** That's deliberate: showing an activity would reveal
   that you're online.
 - **`invalid_scope` when connecting Discord.** Enable the Social SDK for your app (see Discord

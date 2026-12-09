@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DiscordGateway, onlineCheck, type GatewaySession, type SocketLike } from '../src/plugins/discord/gateway.js';
+import { DiscordGateway, OFFLINE_CHECK_MS, onlineCheck, type GatewaySession, type SocketLike } from '../src/plugins/discord/gateway.js';
 import { GatewayPresence } from '../src/plugins/discord/gateway-presence.js';
 import { DiscordApi } from '../src/plugins/discord/api.js';
 import { Publisher } from '../src/plugins/discord/publisher.js';
@@ -46,6 +46,8 @@ const session = (id: string, status: string, client = 'desktop'): GatewaySession
   status,
   client_info: { client, os: 'osx' },
 });
+/** A real client, so the gateway stays connected rather than going dormant. */
+const desk = session('desk', 'online');
 
 function setup() {
   const sockets: FakeSocket[] = [];
@@ -94,14 +96,14 @@ describe('DiscordGateway', () => {
 
   it('tracks SESSIONS_REPLACE', async () => {
     const t = setup();
-    await t.connect([session('ours', 'invisible', 'web')]);
+    await t.connect([session('ours', 'invisible', 'web'), desk]);
     const before = t.changes();
     t.last().receive(0, [session('ours', 'invisible', 'web'), session('desk', 'dnd')], 'SESSIONS_REPLACE', 2);
     expect(t.gw.sessions.map((s) => s.status)).toEqual(['invisible', 'dnd']);
     expect(t.changes()).toBeGreaterThan(before);
   });
 
-  it('carries the activity with the real clients\' status, and goes invisible without one', async () => {
+  it('carries the activity with the real clients\' status, and disconnects without one', async () => {
     const t = setup();
     await t.connect([session('ours', 'online', 'web'), session('desk', 'online')]);
     const s = t.last();
@@ -123,14 +125,15 @@ describe('DiscordGateway', () => {
     await vi.advanceTimersByTimeAsync(2_000);
     expect(presences().at(-1)).toBe('dnd:1');
     s.receive(0, [session('ours', 'dnd', 'web')], 'SESSIONS_REPLACE', 4);
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(presences().at(-1)).toBe('invisible:0');
+    expect(s.closed).toEqual([1000]);
+    expect(t.gw.state).toBe('dormant');
+    expect(t.gw.presence).toBeUndefined();
 
-    // Clearing while already invisible sends nothing new.
-    const count = presences().length;
+    // Clearing while disconnected sends nothing.
+    const count = s.sent.length;
     t.gw.setActivity(null);
     await vi.advanceTimersByTimeAsync(5_000);
-    expect(presences()).toHaveLength(count);
+    expect(s.sent).toHaveLength(count);
   });
 
   it('coalesces quick changes into one update', async () => {
@@ -147,23 +150,23 @@ describe('DiscordGateway', () => {
 
   it('re-sends when Discord reports a different status for our session, at most every 15 s', async () => {
     const t = setup();
-    await t.connect([session('ours', 'invisible', 'web')]);
+    await t.connect([session('ours', 'invisible', 'web'), desk]);
     const s = t.last();
     const op3s = () => s.sent.filter((m) => m.op === 3).length;
     // Right after our update: Discord may just be behind, so wait for it to settle first.
-    s.receive(0, [session('ours', 'online', 'web')], 'SESSIONS_REPLACE', 2);
+    s.receive(0, [session('ours', 'online', 'web'), desk], 'SESSIONS_REPLACE', 2);
     expect(op3s()).toBe(1);
-    s.receive(0, [session('ours', 'invisible', 'web')], 'SESSIONS_REPLACE', 2);
+    s.receive(0, [session('ours', 'invisible', 'web'), desk], 'SESSIONS_REPLACE', 2);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(op3s()).toBe(1); // it caught up by itself
 
-    s.receive(0, [session('ours', 'online', 'web')], 'SESSIONS_REPLACE', 2);
+    s.receive(0, [session('ours', 'online', 'web'), desk], 'SESSIONS_REPLACE', 2);
     expect(op3s()).toBe(2);
-    s.receive(0, [session('ours', 'online', 'web')], 'SESSIONS_REPLACE', 3);
+    s.receive(0, [session('ours', 'online', 'web'), desk], 'SESSIONS_REPLACE', 3);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(op3s()).toBe(2);
     await vi.advanceTimersByTimeAsync(15_000);
-    s.receive(0, [session('ours', 'online', 'web')], 'SESSIONS_REPLACE', 4);
+    s.receive(0, [session('ours', 'online', 'web'), desk], 'SESSIONS_REPLACE', 4);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(op3s()).toBe(3);
   });
@@ -182,7 +185,7 @@ describe('DiscordGateway', () => {
 
   it('heartbeats with the last sequence number, and reconnects (resuming) when acks stop', async () => {
     const t = setup();
-    await t.connect([]);
+    await t.connect([desk]);
     const first = t.last();
     await vi.advanceTimersByTimeAsync(20_000); // jittered first beat: interval * 0.5
     expect(first.sent.at(-1)).toEqual({ op: 1, d: 1 });
@@ -255,7 +258,7 @@ describe('DiscordGateway', () => {
 
   it('does not let a close that never completes stall reconnecting', async () => {
     const t = setup();
-    await t.connect([]);
+    await t.connect([desk]);
     const first = t.last();
     // A half-open socket: close() never produces a 'close' event.
     first.close = (code = 1000) => void first.closed.push(code);
@@ -268,7 +271,7 @@ describe('DiscordGateway', () => {
 
   it('refreshes the token and identifies afresh after an authentication failure', async () => {
     const t = setup();
-    await t.connect([]);
+    await t.connect([desk]);
     t.last().drop(4004);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(t.refreshes()).toBe(1);
@@ -280,7 +283,7 @@ describe('DiscordGateway', () => {
 
   it('identifies afresh after a non-resumable invalid session', async () => {
     const t = setup();
-    await t.connect([]);
+    await t.connect([desk]);
     t.last().receive(9, false);
     await vi.advanceTimersByTimeAsync(1_000);
     t.last().receive(10, { heartbeat_interval: 40_000 });
@@ -289,7 +292,7 @@ describe('DiscordGateway', () => {
 
   it('gives up on fatal close codes', async () => {
     const t = setup();
-    await t.connect([]);
+    await t.connect([desk]);
     t.last().drop(4014);
     await vi.advanceTimersByTimeAsync(120_000);
     expect(t.gw.state).toBe('failed');
@@ -446,6 +449,94 @@ describe('DiscordGateway', () => {
     expect(t.gw.presence?.activities).toEqual([]);
     await publisher.stop();
     t.gw.stop();
+  });
+});
+
+describe('DiscordGateway while nobody is on Discord', () => {
+  const readyWith = (t: ReturnType<typeof setup>, id: string, sessions: GatewaySession[]) => {
+    t.last().receive(10, { heartbeat_interval: 40_000 });
+    t.last().receive(0, { session_id: id, resume_gateway_url: 'wss://resume.test', sessions }, 'READY', 1);
+  };
+
+  it('disconnects when the last real client leaves, withdrawing the activity', async () => {
+    const t = setup();
+    await t.connect([session('ours', 'invisible', 'web'), desk]);
+    const s = t.last();
+    const seen: string[] = [];
+    t.gw.subscribePresence((p) => seen.push(`${p.status}:${p.activities.length}`));
+    await vi.advanceTimersByTimeAsync(2_000);
+    await t.gw.setActivityAndWait({ type: 2, name: 'Plex' });
+    expect(t.gw.presence?.activities).toHaveLength(1);
+
+    s.receive(0, [session('ours', 'online', 'web')], 'SESSIONS_REPLACE', 2);
+    expect(s.closed).toEqual([1000]);
+    expect(t.gw.state).toBe('dormant');
+    expect(t.gw.informed).toBe(true);
+    expect(t.gw.sessions).toEqual([]);
+    expect(t.gw.presence).toBeUndefined();
+    expect(seen).toEqual(['online:1', 'invisible:0']);
+    // Requests while dormant resolve at once as "not shown", without a socket.
+    await expect(t.gw.setActivityAndWait({ type: 2, name: 'Plex' })).resolves.toBe(false);
+    expect(t.sockets).toHaveLength(1);
+  });
+
+  it('goes dormant straight away when nobody is on Discord at READY', async () => {
+    const t = setup();
+    await t.connect([session('ours', 'online', 'web')]);
+    expect(t.last().closed).toEqual([1000]);
+    expect(t.gw.state).toBe('dormant');
+  });
+
+  it('checks every 3 minutes with a fresh connection, and stays once a client is back', async () => {
+    const t = setup();
+    await t.connect([]);
+    expect(t.gw.state).toBe('dormant');
+
+    await vi.advanceTimersByTimeAsync(OFFLINE_CHECK_MS - 1);
+    expect(t.sockets).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(t.sockets).toHaveLength(2);
+    // Still trusted as "offline" while the check connects; a fresh IDENTIFY, not a resume.
+    expect(t.gw.state).toBe('reconnecting');
+    expect(t.gw.informed).toBe(true);
+    expect(t.last().url).toBe('wss://gateway.test/?v=10&encoding=json');
+    readyWith(t, 'ours2', [session('ours2', 'invisible', 'web')]);
+    expect(t.last().ops()[0]).toBe(2);
+    expect(t.last().closed).toEqual([1000]);
+    expect(t.gw.state).toBe('dormant');
+
+    await vi.advanceTimersByTimeAsync(OFFLINE_CHECK_MS);
+    expect(t.sockets).toHaveLength(3);
+    readyWith(t, 'ours3', [session('ours3', 'invisible', 'web'), desk]);
+    expect(t.gw.state).toBe('ready');
+    expect(t.last().closed).toEqual([]);
+    expect(t.gw.sessions).toHaveLength(2);
+  });
+
+  it('checks early on request, at most every 30 s', async () => {
+    const t = setup();
+    await t.connect([]);
+    t.gw.checkSoon();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sockets).toHaveLength(2);
+    readyWith(t, 'ours2', []);
+    expect(t.gw.state).toBe('dormant');
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    t.gw.checkSoon();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.sockets).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(t.sockets).toHaveLength(3);
+  });
+
+  it('stops checking once stopped', async () => {
+    const t = setup();
+    await t.connect([]);
+    t.gw.stop();
+    await vi.advanceTimersByTimeAsync(OFFLINE_CHECK_MS * 2);
+    expect(t.sockets).toHaveLength(1);
+    expect(t.gw.state).toBe('stopped');
   });
 });
 

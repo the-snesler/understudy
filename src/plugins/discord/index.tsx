@@ -7,7 +7,7 @@ import { Layout, Notice, timeAgo } from '../../web/layout.js';
 import { Icon } from '../../web/icons.js';
 import { DiscordApi, type TokenProvider } from './api.js';
 import { GatewayPresence } from './gateway-presence.js';
-import { DiscordGateway, onlineCheck, realSessions, type GatewaySession } from './gateway.js';
+import { DiscordGateway, OFFLINE_CHECK_MS, onlineCheck, realSessions, type GatewaySession } from './gateway.js';
 import { HeadlessSession } from './headless.js';
 import {
   buildAuthorizeUrl,
@@ -212,6 +212,7 @@ function createDiscord(ctx: OutputContext<Config>) {
 
   const pagePath = `/instances/${ctx.instanceId}`;
   let unprovide: (() => void) | undefined;
+  let hadSelection = false;
 
   return {
     start() {
@@ -246,6 +247,10 @@ function createDiscord(ctx: OutputContext<Config>) {
       unprovide?.();
     },
     onState(s: Parameters<Publisher['onState']>[0]) {
+      // Something started playing: if we're disconnected while you're offline, look now rather
+      // than at the next scheduled check, in case you're back on Discord.
+      if (s.selected && !hadSelection) gateway.checkSoon();
+      hadSelection = !!s.selected;
       publisher.onState(s);
     },
     status() {
@@ -387,7 +392,7 @@ function SessionsView({ gateway }: { gateway: DiscordGateway }) {
   const own = gateway.ownSessionIds;
   const real = realSessions(gateway.sessions, own);
   const role = (session: GatewaySession) => session.session_id === gateway.sessionId ? 'Understudy (Gateway)' : own.has(session.session_id) ? 'Understudy (previous)' : session.session_id.startsWith('h:') ? 'Understudy (headless)' : session.session_id === 'all' ? 'Combined' : 'Your client';
-  const state = { connecting: 'Connecting', ready: 'Connected', reconnecting: 'Reconnecting', stopped: 'Stopped', failed: 'Failed' }[gateway.state];
+  const state = { connecting: 'Connecting', ready: 'Connected', reconnecting: 'Reconnecting', dormant: `Disconnected while you’re offline (checks every ${OFFLINE_CHECK_MS / 60_000} min)`, stopped: 'Stopped', failed: 'Failed' }[gateway.state];
   return <>
     <dl class="detail-list"><dt>Your clients</dt><dd>{gateway.informed ? real.length ? real.map((session) => `${session.status} · ${session.client_info?.client ?? 'client'}`).join(', ') : 'Offline' : 'Checking…'}</dd><dt>Understudy’s session</dt><dd>{gateway.presence ? `${gateway.presence.status}${gateway.presence.activities.length ? ', with activity' : ''}` : 'Inactive'}</dd><dt>Gateway</dt><dd>{state}</dd></dl>
     {gateway.lastError && gateway.state !== 'ready' && <p class="help field-error">{gateway.lastError}</p>}

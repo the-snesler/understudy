@@ -15,6 +15,11 @@ import { errorMessage, type Logger } from '../../core/log.js';
  *
  * This replaces headless sessions when we know the user is on Discord: Discord's headless delete
  * endpoint answers 204 but leaves the session behind, holding the user online for minutes.
+ *
+ * While none of the user's real clients are connected, we disconnect too ('dormant') and only
+ * reconnect briefly every few minutes to see whether they're back. Discord holds back mobile push
+ * notifications while any non-mobile session is connected, even our invisible, AFK one, so staying
+ * connected after the user's computer sleeps would swallow their notifications.
  */
 
 export interface GatewaySession {
@@ -33,7 +38,7 @@ export interface SocketLike {
   addEventListener(type: 'open' | 'message' | 'close' | 'error', listener: (ev: any) => void): void;
 }
 
-export type GatewayState = 'connecting' | 'ready' | 'reconnecting' | 'stopped' | 'failed';
+export type GatewayState = 'connecting' | 'ready' | 'reconnecting' | 'dormant' | 'stopped' | 'failed';
 
 /** An activity as sent in a Gateway presence update (op 3). */
 export interface GatewayActivity {
@@ -102,6 +107,10 @@ const HANDSHAKE_MS = 30_000;
 const CORRECTION_GAP_MS = 15_000;
 /** Discord's session list can lag our own update by a moment; only correct after this. */
 const SETTLE_MS = 5_000;
+/** While dormant, how often to reconnect and check whether the user is back on Discord. */
+export const OFFLINE_CHECK_MS = 3 * 60_000;
+/** Minimum spacing between checks asked for early (see `checkSoon`). */
+const EARLY_CHECK_GAP_MS = 30_000;
 /** Which real-client status to copy when they differ: dnd is account-wide; idle only if all are. */
 const STATUS_ORDER = ['dnd', 'online', 'idle'];
 
@@ -136,6 +145,10 @@ export class DiscordGateway {
   private heartbeat: ReturnType<typeof setInterval> | undefined;
   private firstBeat: ReturnType<typeof setTimeout> | undefined;
   private reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  private dormantTimer: ReturnType<typeof setTimeout> | undefined;
+  /** When this connection is a dormant check, rather than one the user's clients keep open. */
+  private checking = false;
+  private lastCheckAt = 0;
   private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   private acked = true;
   private attempt = 0;
@@ -168,7 +181,8 @@ export class DiscordGateway {
    */
   get informed(): boolean {
     if (!this.hasInfo) return false;
-    if (this.state === 'ready') return true;
+    // Dormant: the last check found nobody on Discord, and we look again on a schedule.
+    if (this.state === 'ready' || this.state === 'dormant') return true;
     return this.state === 'reconnecting' && Date.now() - this.disconnectedAt < STALE_GRACE_MS;
   }
 
@@ -237,6 +251,8 @@ export class DiscordGateway {
     this.activity = null;
     this.rejectPresenceRequests('The Discord Gateway stopped before sending the presence update');
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.dormantTimer);
+    this.checking = false;
     clearTimeout(this.handshakeTimer);
     this.stopHeartbeat();
     // 1000 ends the session immediately, rather than leaving it to time out.
@@ -261,7 +277,8 @@ export class DiscordGateway {
   }
 
   private async connect(): Promise<void> {
-    this.state = this.attempt === 0 && !this.sessionId ? 'connecting' : 'reconnecting';
+    // A dormant check counts as reconnecting, so the last session list stays trusted meanwhile.
+    this.state = this.attempt === 0 && !this.sessionId && !this.checking ? 'connecting' : 'reconnecting';
     this.opts.onChange();
     let token: string;
     try {
@@ -354,6 +371,7 @@ export class DiscordGateway {
         this.ready(send);
         this.logSessions();
         if (!this.hasInfo) this.opts.log.warn('Discord did not include session info in READY; waiting for SESSIONS_REPLACE');
+        else this.sleepIfAlone();
         break;
       case 'RESUMED':
         this.ready(send);
@@ -363,6 +381,7 @@ export class DiscordGateway {
           this.sessions = d;
           this.hasInfo = true;
           this.logSessions();
+          if (this.sleepIfAlone()) break;
           this.syncPresence();
           this.correctPresence();
           this.opts.onChange();
@@ -383,6 +402,8 @@ export class DiscordGateway {
 
   /** Send our presence if it changed, at most once per PRESENCE_GAP_MS. */
   private syncPresence(force = false): void {
+    // Dormant: our session is gone, so nothing is shown, whatever was asked for.
+    if (this.state === 'dormant') return this.confirmPresenceRequests(INVISIBLE);
     if (this.state !== 'ready' || !this.sendFn || this.socket?.readyState !== OPEN) return;
     const presence = this.desiredPresence();
     const json = JSON.stringify(presence);
@@ -443,6 +464,72 @@ export class DiscordGateway {
     this.lastCorrectionAt = Date.now();
     this.opts.log.warn(`Discord reports our Gateway session as "${own.status}", expected "${this.sentPresence.status}"; re-sending`);
     this.syncPresence(true);
+  }
+
+  /**
+   * If none of the user's real clients are connected, disconnect and check again later. Returns
+   * whether we went dormant.
+   */
+  private sleepIfAlone(): boolean {
+    if (this.state !== 'ready' || !this.hasInfo) return false;
+    const alone = realSessions(this.sessions, this.ownSessionIds).length === 0;
+    if (!alone) {
+      if (this.checking) this.opts.log.info('Back on Discord; staying connected');
+      this.checking = false;
+      return false;
+    }
+    if (!this.checking) {
+      this.opts.log.info(`Nobody is on Discord; disconnecting until you are (checking every ${OFFLINE_CHECK_MS / 60_000} min)`);
+    }
+    this.checking = false;
+    const socket = this.socket;
+    this.detach();
+    // 1000 ends the session at once; a dropped one would linger (and hold notifications) for minutes.
+    try {
+      if (socket && socket.readyState === OPEN) socket.close(1000, 'nobody on Discord');
+    } catch {
+      // Already closing; nothing to do.
+    }
+    this.resetSession();
+    this.sessions = [];
+    this.state = 'dormant';
+    const wasShowing = !!this.sentPresence?.activities.length;
+    this.sentPresence = undefined;
+    this.sentJson = '';
+    this.confirmPresenceRequests(INVISIBLE);
+    if (wasShowing) {
+      // Our session, and with it the activity, is gone.
+      for (const listener of this.presenceListeners) {
+        try { listener(INVISIBLE); } catch (error) { this.opts.log.error(`Presence observer failed: ${errorMessage(error)}`); }
+      }
+    }
+    clearTimeout(this.dormantTimer);
+    this.dormantTimer = setTimeout(() => this.check(), OFFLINE_CHECK_MS);
+    this.opts.onChange();
+    return true;
+  }
+
+  /** While dormant, check now (at most every 30 s) whether the user is back, e.g. because something started playing. */
+  checkSoon(): void {
+    if (this.state !== 'dormant') return;
+    const wait = this.lastCheckAt + EARLY_CHECK_GAP_MS - Date.now();
+    if (wait > 0) {
+      clearTimeout(this.dormantTimer);
+      this.dormantTimer = setTimeout(() => this.check(), wait);
+      return;
+    }
+    this.check();
+  }
+
+  private check(): void {
+    if (this.state !== 'dormant') return;
+    clearTimeout(this.dormantTimer);
+    this.dormantTimer = undefined;
+    this.lastCheckAt = Date.now();
+    this.checking = true;
+    this.attempt = 0;
+    this.disconnectedAt = Date.now();
+    void this.connect();
   }
 
   /** Log the session list when it changes, e.g. "ours=invisible, headless=online, desktop/osx=online". */
@@ -533,6 +620,7 @@ export class DiscordGateway {
 
   private fail(message: string): void {
     this.state = 'failed';
+    this.checking = false;
     this.lastError = message;
     this.rejectPresenceRequests(message);
     this.resetSession();
