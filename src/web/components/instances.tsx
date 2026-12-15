@@ -90,7 +90,8 @@ function InstanceRow({
     ? activity
       ? `${activity.title}${activity.subtitle ? ` · ${activity.subtitle}` : ''}`
       : kind === 'source' ? 'Not playing anything'
-        : view.plugin?.kind === 'output' && view.plugin.publishes === 'history' ? 'Publishes your history at a secret link'
+        : view.plugin?.kind === 'output' && view.plugin.publishes === 'history'
+          ? view.config.config.mode === 'live' ? 'Publishes the Hub’s activity at a secret link' : 'Publishes your history at a secret link'
         : view.status.message
     : 'Not checking';
   const lastSuccess = view.status.lastSuccessAt;
@@ -131,10 +132,13 @@ export function InstanceList({
   views,
   kind,
   hub,
+  historyViews,
 }: {
   views: InstanceView[];
   kind: 'source' | 'output';
   hub: Hub;
+  /** History sources, listed in a lower section of the Sources card. */
+  historyViews?: InstanceView[];
 }) {
   return (
     <section class="card flush">
@@ -161,20 +165,21 @@ export function InstanceList({
           />
         ))}
       </div>
+      {historyViews && <HistorySourceList views={historyViews} />}
     </section>
   );
 }
 
-/** History sources only add to history, so they sit apart from the Sources → Hub → Outputs flow. */
-export function HistorySourceList({ views }: { views: InstanceView[] }) {
+/** History sources only add to history: they never reach the Hub, so they sit below the ranked sources. */
+function HistorySourceList({ views }: { views: InstanceView[] }) {
   return (
-    <section class="card flush history-sources">
-      <div class="card-header">
-        <div>
-          <h2>History sources</h2>
-          <p class="muted small">Add past activity to your Calendar. Outputs never show it live.</p>
+    <div class="history-sources">
+      <div class="subsection-header">
+        <div class="section-heading">
+          <h3>History sources</h3>
+          <span class="small muted">Add past activity to your Calendar · never shown live</span>
         </div>
-        <a href="/instances/new?kind=history" class="small font-semibold">+ Add</a>
+        <a href="/instances/new?kind=history" class="small font-semibold">+ Add history source</a>
       </div>
       {views.length ? views.map((view) => (
         <div class={`compact-row ${view.config.enabled ? '' : 'off'}`} data-instance-id={view.config.id}>
@@ -188,12 +193,9 @@ export function HistorySourceList({ views }: { views: InstanceView[] }) {
           <ToggleForm view={view} />
         </div>
       )) : (
-        <div class="empty-state">
-          Import calendar events, or record games Discord sees you playing.{' '}
-          <a href="/instances/new?kind=history">Add a history source</a>
-        </div>
+        <div class="empty-state">Import calendar events, or record games Discord sees you playing.</div>
       )}
-    </section>
+    </div>
   );
 }
 

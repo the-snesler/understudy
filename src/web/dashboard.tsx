@@ -4,7 +4,7 @@ import type { LogBuffer, LogEntry } from '../core/log.js';
 import type { InstanceView, Registry } from '../core/registry.js';
 import { ActivityCard } from './components/activity.js';
 import { TodayCard } from './components/history.js';
-import { HistorySourceList, InstanceList } from './components/instances.js';
+import { InstanceList } from './components/instances.js';
 import { PageHeader } from './components/page.js';
 import { pausedMediaLabels, RuleRow } from './components/rules.js';
 import { Icon } from './icons.js';
@@ -59,6 +59,7 @@ export function Dashboard({
             views={views.filter((view) => view.plugin?.kind === 'source')}
             kind="source"
             hub={hub}
+            historyViews={views.filter((view) => view.plugin?.kind === 'history')}
           />
           <HubCard selection={selection} rules={rules} />
           <InstanceList
@@ -69,7 +70,6 @@ export function Dashboard({
         </div>
         <aside class="aside-column">
           <TodayCard stats={history?.today(rules.timeZone)} />
-          <HistorySourceList views={views.filter((view) => view.plugin?.kind === 'history')} />
           <NeedsAttentionCard issues={issues} recentWarnings={recentWarnings} />
         </aside>
       </div>

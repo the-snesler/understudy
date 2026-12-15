@@ -455,17 +455,26 @@ function checkedRetention(days: number): number {
   return days;
 }
 
+const dayFormatters = new Map<string, Intl.DateTimeFormat>();
+
+/** The calendar date at `at` in an IANA zone, as UTC midnight of that date. */
+function zonedDate(at: number, timeZone: string): number {
+  let formatter = dayFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat('en-US', {
+      timeZone, calendar: 'iso8601', year: 'numeric', month: 'numeric', day: 'numeric',
+    });
+    dayFormatters.set(timeZone, formatter);
+  }
+  const parts = formatter.formatToParts(at);
+  const number = (type: string) => Number(parts.find((part) => part.type === type)!.value);
+  return Date.UTC(number('year'), number('month') - 1, number('day'));
+}
+
 /** Midnight boundaries in an IANA zone, including 23/25-hour days and fractional UTC offsets. */
 export function zonedDayBounds(at: number, timeZone: string): { startAt: number; endAt: number } {
   checkedTime(at);
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone, calendar: 'iso8601', year: 'numeric', month: 'numeric', day: 'numeric',
-  });
-  const dayAt = (time: number) => {
-    const parts = formatter.formatToParts(time);
-    const number = (type: string) => Number(parts.find((part) => part.type === type)!.value);
-    return Date.UTC(number('year'), number('month') - 1, number('day'));
-  };
+  const dayAt = (time: number) => zonedDate(time, timeZone);
   const day = dayAt(at);
   const first = (low: number, high: number, target: number) => {
     while (low < high) {
@@ -479,6 +488,61 @@ export function zonedDayBounds(at: number, timeZone: string): { startAt: number;
     startAt: first(at - 2 * DAY_MS, at, day),
     endAt: first(at, at + 2 * DAY_MS, day + DAY_MS),
   };
+}
+
+export interface ZonedDay {
+  /** The local calendar date, e.g. `2026-10-10`. */
+  date: string;
+  startAt: number;
+  endAt: number;
+}
+
+/** The calendar days in an IANA zone that end with `at`'s day, oldest first: `count` days in all. */
+export function zonedDays(at: number, count: number, timeZone: string): ZonedDay[] {
+  const total = Math.max(0, Math.floor(count));
+  if (!total) return [];
+  const label = (date: number) => new Date(date).toISOString().slice(0, 10);
+  let { startAt, endAt } = zonedDayBounds(at, timeZone);
+  const days: ZonedDay[] = [{ date: label(zonedDate(startAt, timeZone)), startAt, endAt }];
+  while (days.length < total) {
+    endAt = startAt;
+    const date = zonedDate(endAt - 1, timeZone);
+    // Most days last 24 hours; search for the boundary only around DST changes.
+    const guess = startAt - DAY_MS;
+    startAt = zonedDate(guess, timeZone) === date && zonedDate(guess - 1, timeZone) < date
+      ? guess
+      : zonedDayBounds(endAt - 1, timeZone).startAt;
+    days.push({ date: label(date), startAt, endAt });
+  }
+  return days.reverse();
+}
+
+export type DayTotals = ZonedDay & ActivityTotals;
+
+/** Activity totals for each day (see `activityTotals`), counting nothing after `at`. */
+export function dailyTotals(items: HistorySegment[], days: ZonedDay[], at: number): DayTotals[] {
+  // Bucket segments by the days they overlap, so long histories don't rescan every segment per day.
+  const buckets = days.map((): HistorySegment[] => []);
+  const firstDayEndingAfter = (time: number) => {
+    let low = 0;
+    let high = days.length;
+    while (low < high) {
+      const middle = Math.floor((low + high) / 2);
+      if (days[middle]!.endAt <= time) low = middle + 1;
+      else high = middle;
+    }
+    return low;
+  };
+  for (const item of items) {
+    const finish = item.endedAt ?? at;
+    for (let index = firstDayEndingAfter(item.startedAt); index < days.length && days[index]!.startAt < finish; index++) {
+      buckets[index]!.push(item);
+    }
+  }
+  return days.map((day, index) => ({
+    ...day,
+    ...activityTotals(buckets[index]!, day.startAt, Math.min(day.endAt, at), at),
+  }));
 }
 
 export type ActivityTotals = Omit<DailyStats, 'startAt' | 'endAt'>;
