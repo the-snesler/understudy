@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { NowPlaying, SourceActivity } from '../src/core/activity.js';
-import { HistoryStore, unionDuration, zonedDayBounds } from '../src/core/history.js';
+import { dailyTotals, HistoryStore, unionDuration, zonedDayBounds, zonedDays } from '../src/core/history.js';
 import type { HistoryReader } from '../src/core/plugin.js';
 import { groupSegments } from '../src/core/timeline.js';
 import { historyCalendar } from '../src/plugins/feeds/calendar.js';
@@ -312,6 +312,30 @@ describe('daily totals', () => {
     const nepal = zonedDayBounds(Date.parse('2026-10-10T12:00:00Z'), 'Asia/Kathmandu');
     expect(nepal.startAt).toBe(Date.parse('2026-10-09T18:15:00Z'));
     expect(() => zonedDayBounds(Date.now(), 'Mars/Olympus')).toThrow();
+  });
+
+  it('lists whole local days through a DST change and splits totals at midnight', () => {
+    const days = zonedDays(Date.parse('2026-03-09T03:00:00Z'), 3, 'America/Chicago');
+    expect(days).toEqual([
+      { date: '2026-03-06', startAt: Date.parse('2026-03-06T06:00:00Z'), endAt: Date.parse('2026-03-07T06:00:00Z') },
+      { date: '2026-03-07', startAt: Date.parse('2026-03-07T06:00:00Z'), endAt: Date.parse('2026-03-08T06:00:00Z') },
+      { date: '2026-03-08', startAt: Date.parse('2026-03-08T06:00:00Z'), endAt: Date.parse('2026-03-09T05:00:00Z') },
+    ]);
+    expect(zonedDays(Date.now(), 0, 'UTC')).toEqual([]);
+
+    let now = Date.parse('2026-03-08T05:00:00Z'); // 11 PM on March 7 in Chicago.
+    const store = history(() => now);
+    store.recordSource('plex', activity());
+    now = Date.parse('2026-03-08T07:00:00Z');
+    store.recordSource('plex', null);
+    store.recordSource('switch', activity({ kind: 'playing' }));
+    now = Date.parse('2026-03-08T08:00:00Z');
+    const totals = dailyTotals(store.query(), days, now);
+    expect(totals.map(({ date, watching, playing }) => ({ date, watching, playing }))).toEqual([
+      { date: '2026-03-06', watching: 0, playing: 0 },
+      { date: '2026-03-07', watching: 3_600_000, playing: 0 },
+      { date: '2026-03-08', watching: 3_600_000, playing: 3_600_000 },
+    ]);
   });
 
   it('merges contained and touching intervals', () => {

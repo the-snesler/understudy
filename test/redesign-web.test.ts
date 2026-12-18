@@ -209,6 +209,44 @@ describe('history feed outputs', () => {
     expect((await t.app.request(calendar.url.pathname + calendar.url.search)).status).toBe(404);
   });
 
+  it('publishes current activity, a limited history window, or daily totals as the JSON feed is set up', async () => {
+    const t = await boot();
+    const json = await addFeed(t, 'json-feed');
+    const read = async (query = '') => (await t.app.request(json.url.pathname + json.url.search + query)).json() as Promise<Record<string, any>>;
+    await vi.advanceTimersByTimeAsync(3_600_000);
+
+    expect((await t.form(`/instances/${json.id}/settings`, { 'cfg.mode': 'live' })).status).toBe(302);
+    const live = await read();
+    expect(live.activity).toMatchObject({ sourceId: 'a', sourceLabel: 'Source A', title: 'Activity A', kind: 'watching' });
+    expect(live).not.toHaveProperty('segments');
+    expect((await t.app.request(`/instances/${json.id}`, { headers: t.session })).status).toBe(200);
+    const overview = await (await t.app.request('/', { headers: t.session })).text();
+    expect(overview).toContain('Publishes the Hub’s activity at a secret link');
+    t.hub.setPaused(true);
+    expect(await read()).toMatchObject({ activity: null, reason: 'Publishing is paused' });
+    t.hub.setPaused(false);
+
+    await t.form(`/instances/${json.id}/settings`, { 'cfg.mode': 'history', 'cfg.days': '1' });
+    const today = await read('&from=2026-01-01');
+    expect(today.from).toBe(Date.parse('2026-10-10T00:00:00Z'));
+    expect(today.segments).toEqual(expect.arrayContaining([expect.objectContaining({ sourceId: 'a' })]));
+    expect(today.outputSegments).toEqual(expect.any(Array));
+
+    await t.form(`/instances/${json.id}/settings`, {
+      'cfg.detail': 'daily', 'cfg.days': '2', 'cfg.includeDisplayed.__bool': '1',
+    });
+    const daily = await read();
+    expect(daily).not.toHaveProperty('segments');
+    expect(daily.days).toEqual([
+      { date: '2026-10-09', startAt: Date.parse('2026-10-09T00:00:00Z'), endAt: Date.parse('2026-10-10T00:00:00Z'), watching: 0, listening: 0, playing: 0 },
+      { date: '2026-10-10', startAt: Date.parse('2026-10-10T00:00:00Z'), endAt: Date.parse('2026-10-11T00:00:00Z'), watching: 3_600_000, listening: 0, playing: 0 },
+    ]);
+    const narrowed = await read('&from=2026-10-10T12:30:00Z');
+    expect(narrowed.days).toEqual([expect.objectContaining({ date: '2026-10-10', startAt: Date.parse('2026-10-10T12:30:00Z'), watching: 1_800_000 })]);
+    const until = await read('&to=2026-10-10T12:15:00Z');
+    expect(until.days.at(-1)).toMatchObject({ endAt: Date.parse('2026-10-10T12:15:00Z'), watching: 900_000 });
+  });
+
   it('rotates one feed link with an authenticated, same-origin request', async () => {
     const t = await boot();
     const feed = await addFeed(t, 'calendar-feed');
